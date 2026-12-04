@@ -1,4 +1,4 @@
-export type VideoMode = 0x00 | 0x03 | 0x13;
+export type VideoMode = 0x00 | 0x01 | 0x03 | 0x13;
 
 export interface TextCell {
   char: number;
@@ -90,7 +90,7 @@ export class VideoController {
   setMode(modeNum: number): void {
     const m = (modeNum & 0x7f) as VideoMode;
     if (m === 0x00 || m === 0x01) {
-      this.mode = 0x00;
+      this.mode = m;
       this.cols = 40;
       this.rows = 25;
     } else if (m === 0x13) {
