@@ -128,4 +128,27 @@ export class Registers {
       IP: this.values.IP & 0xffff,
     };
   }
+
+  createSnapshot(): RegistersSnapshot {
+    return {
+      values: { ...this.values },
+      previousValues: { ...this.previousValues },
+      readInStep: Array.from(this.readInStep),
+      trackingReads: this.trackingReads,
+    };
+  }
+
+  restoreSnapshot(snap: RegistersSnapshot): void {
+    this.values = { ...snap.values };
+    this.previousValues = { ...snap.previousValues };
+    this.readInStep = new Set(snap.readInStep);
+    this.trackingReads = snap.trackingReads;
+  }
+}
+
+export interface RegistersSnapshot {
+  readonly values: Record<RegisterName, number>;
+  readonly previousValues: Record<RegisterName, number>;
+  readonly readInStep: RegisterName[];
+  readonly trackingReads: boolean;
 }

@@ -99,9 +99,9 @@ function error(errorMessage: string, suggestion: string): OperandParseOutcome {
 }
 
 /**
- * Evalúa una expresión aritmética simple (ej: `OFFSET msg + 2` o `arr + 1` o `10 + 4`).
+ * Evalúa una expresión aritmética simple (ej: `OFFSET msg + 2`, `$ - msg`, `arr + 1` o `10 + 4`).
  */
-function tryEvalSymbolExpr(
+export function tryEvalSymbolExpr(
   expr: string,
   symbols: ReadonlyMap<string, number>,
   allowUnresolvedSymbol: boolean,

@@ -63,4 +63,12 @@ export class KeyboardBuffer {
   clear(): void {
     this.queue = [];
   }
+
+  createSnapshot(): KeyPress[] {
+    return this.queue.map((k) => ({ ...k }));
+  }
+
+  restoreSnapshot(entries: readonly KeyPress[]): void {
+    this.queue = entries.map((k) => ({ ...k }));
+  }
 }

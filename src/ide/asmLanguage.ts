@@ -9,7 +9,8 @@ const INSTRUCTIONS = new Set([
   'AND', 'OR', 'XOR', 'NOT', 'TEST', 'SHL', 'SHR', 'SAL', 'SAR', 'ROL', 'ROR', 'RCL', 'RCR',
   'JMP', 'JE', 'JZ', 'JNE', 'JNZ', 'JG', 'JNLE', 'JGE', 'JNL', 'JL', 'JNGE', 'JLE', 'JNG',
   'JA', 'JNBE', 'JAE', 'JNB', 'JNC', 'JB', 'JC', 'JNAE', 'JBE', 'JNA', 'JO', 'JNO', 'JS', 'JNS', 'JP', 'JPE', 'JNP', 'JPO',
-  'CALL', 'RET', 'LOOP', 'LOOPE', 'LOOPZ', 'LOOPNE', 'LOOPNZ', 'JCXZ',
+  'CALL', 'RET', 'RETF', 'IRET', 'LOOP', 'LOOPE', 'LOOPZ', 'LOOPNE', 'LOOPNZ', 'JCXZ',
+  'DAA', 'DAS', 'AAA', 'AAS', 'AAM', 'AAD', 'SAHF', 'LAHF', 'XLAT', 'XLATB',
   'MOVSB', 'MOVSW', 'LODSB', 'LODSW', 'STOSB', 'STOSW', 'CMPSB', 'CMPSW', 'SCASB', 'SCASW',
   'REP', 'REPE', 'REPZ', 'REPNE', 'REPNZ',
   'INT', 'HLT', 'NOP', 'CLC', 'STC', 'CMC', 'CLI', 'STI', 'CLD', 'STD',
@@ -173,7 +174,7 @@ export function createBreakpointExtension(onToggleLine: (lineNumber: number) => 
 
 export const asmEditorBaseTheme = EditorView.baseTheme({
   '&': {
-    fontSize: '13.5px',
+    fontSize: '15px',
     fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
     height: '100%',
     backgroundColor: '#FFFFFF',
@@ -185,7 +186,7 @@ export const asmEditorBaseTheme = EditorView.baseTheme({
   },
   '.cm-scroller': {
     fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
-    lineHeight: '1.6',
+    lineHeight: '1.65',
   },
   '.cm-gutters': {
     borderRight: '1px solid #CBD5E1',

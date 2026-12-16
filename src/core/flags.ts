@@ -173,4 +173,24 @@ export class Flags {
       OF: this.get('OF'),
     };
   }
+
+  createSnapshot(): FlagsSnapshot {
+    return {
+      value: this.value,
+      previousValue: this.previousValue,
+      touchedInStep: Array.from(this.touchedInStep),
+    };
+  }
+
+  restoreSnapshot(snap: FlagsSnapshot): void {
+    this.value = snap.value;
+    this.previousValue = snap.previousValue;
+    this.touchedInStep = new Set(snap.touchedInStep);
+  }
+}
+
+export interface FlagsSnapshot {
+  readonly value: number;
+  readonly previousValue: number;
+  readonly touchedInStep: FlagName[];
 }

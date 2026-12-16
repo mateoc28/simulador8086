@@ -24,4 +24,12 @@ export interface AsmProject {
   files: AsmFile[];
 }
 
-export type BottomTabId = 'console' | 'memory' | 'stack' | 'diagnostics';
+export type BottomTabId = 'memory' | 'stack' | 'diagnostics' | 'io';
+
+export interface DisplayFormatPrefs {
+  hex: boolean;
+  dec: boolean;
+  bin: boolean;
+  ascii: boolean;
+}
+

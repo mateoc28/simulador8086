@@ -70,6 +70,8 @@ export class VideoController {
   cursorEnd = 7;
   cursorHidden = false;
   blinkEnabled = true;
+  usesScreenAddressing = false;
+  hasTextOutput = false;
 
   private pages: TextCell[][][] = [];
   private cursors: CursorPosition[] = [];
@@ -85,6 +87,12 @@ export class VideoController {
     this.cursorStart = 6;
     this.cursorEnd = 7;
     this.cursorHidden = false;
+    this.usesScreenAddressing = false;
+    this.hasTextOutput = false;
+  }
+
+  markScreenAddressing(): void {
+    this.usesScreenAddressing = true;
   }
 
   setMode(modeNum: number): void {
@@ -301,4 +309,54 @@ export class VideoController {
     }
     return 0;
   }
+
+  createSnapshot(): VideoSnapshot {
+    return {
+      mode: this.mode,
+      cols: this.cols,
+      rows: this.rows,
+      activePage: this.activePage,
+      cursorStart: this.cursorStart,
+      cursorEnd: this.cursorEnd,
+      cursorHidden: this.cursorHidden,
+      blinkEnabled: this.blinkEnabled,
+      usesScreenAddressing: this.usesScreenAddressing,
+      hasTextOutput: this.hasTextOutput,
+      pages: this.pages.map((grid) => grid.map((row) => row.map((cell) => ({ ...cell })))),
+      cursors: this.cursors.map((c) => ({ ...c })),
+      graphicsBuffer: new Uint8Array(this.graphicsBuffer),
+    };
+  }
+
+  restoreSnapshot(snap: VideoSnapshot): void {
+    this.mode = snap.mode;
+    this.cols = snap.cols;
+    this.rows = snap.rows;
+    this.activePage = snap.activePage;
+    this.cursorStart = snap.cursorStart;
+    this.cursorEnd = snap.cursorEnd;
+    this.cursorHidden = snap.cursorHidden;
+    this.blinkEnabled = snap.blinkEnabled;
+    this.usesScreenAddressing = snap.usesScreenAddressing;
+    this.hasTextOutput = snap.hasTextOutput;
+    this.pages = snap.pages.map((grid) => grid.map((row) => row.map((cell) => ({ ...cell }))));
+    this.cursors = snap.cursors.map((c) => ({ ...c }));
+    this.graphicsBuffer.set(snap.graphicsBuffer);
+  }
+}
+
+export interface VideoSnapshot {
+  readonly mode: VideoMode;
+  readonly cols: number;
+  readonly rows: number;
+  readonly activePage: number;
+  readonly cursorStart: number;
+  readonly cursorEnd: number;
+  readonly cursorHidden: boolean;
+  readonly blinkEnabled: boolean;
+  readonly usesScreenAddressing: boolean;
+  readonly hasTextOutput: boolean;
+  readonly pages: TextCell[][][];
+  readonly cursors: CursorPosition[];
+  readonly graphicsBuffer: Uint8Array;
 }

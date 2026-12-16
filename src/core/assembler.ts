@@ -1,10 +1,25 @@
 import { AsmDiagnostic } from './diagnostics';
+import { toSigned16 } from './formatters';
 import { indexOfReg } from './modrm';
 import { parseNumberLiteral } from './numberParser';
-import { isValidIdentifier, Operand, parseOperand, SizeHint, sizeHintBits } from './operand';
-import { is16BitRegister, is8BitRegister, isSegmentRegister } from './register';
+import {
+  isValidIdentifier,
+  Operand,
+  parseOperand,
+  SizeHint,
+  sizeHintBits,
+  tryEvalSymbolExpr,
+} from './operand';
+import { is16BitRegister, is8BitRegister, isSegmentRegister, parseRegister } from './register';
 
 export type ProgramType = 'COM' | 'EXE';
+
+export interface DeclaredPeripheral {
+  readonly kind: 'seven_seg' | 'leds' | 'keypad' | 'buttons' | 'console';
+  readonly port: number;
+  readonly label?: string;
+  readonly sevenSegMode?: 'dec' | 'hex' | 'ascii' | 'raw';
+}
 
 export interface AssembledProgram {
   readonly success: boolean;
@@ -16,6 +31,11 @@ export interface AssembledProgram {
   readonly initialIp: number;
   readonly initialSp: number;
   readonly usesAtData: boolean;
+  readonly usesIoPorts?: boolean;
+  readonly usesConsoleOutput?: boolean;
+  readonly usesKeyboardInput?: boolean;
+  readonly usedPorts?: readonly number[];
+  readonly declaredPeripherals?: readonly DeclaredPeripheral[];
   readonly machineCode: Uint8Array;
   readonly dataCode: Uint8Array;
   readonly symbolTable: Readonly<Record<string, number>>;
@@ -194,17 +214,45 @@ export class Assembler8086 {
       }
     }
 
+    // Pre-escaneo de directivas de periféricos (#PERIFERICO / ; @PERIFERICO)
+    const declaredPeripherals = parsePeripheralDirectives(lines);
+
     const parsedLines: ParsedLine[] = [];
+    const labelOnlyLineNumbers = new Set<number>();
+    const openProcs: Array<{ name: string; line: number; raw: string }> = [];
+    const expandedRel8Lines = new Set<number>();
 
-    // PASADA 1: recolectar etiquetas, directivas y calcular desplazamientos
-    for (let i = 0; i < lines.length; i++) {
-      const lineNum = i + 1;
-      const raw = lines[i];
-      const clean = stripComment(raw).trim();
-      if (!clean) continue;
+    // PASADA 1 con relajación iterativa automática de saltos condicionales (> -128..+127 bytes)
+    for (let relaxIter = 0; relaxIter < 32; relaxIter++) {
+      diagnostics.length = 0;
+      symbols.clear();
+      if (isSegmented) {
+        symbols.set('@DATA', dataSegment);
+        symbols.set('@CODE', codeSegment);
+      }
+      for (const k of Object.keys(lineToAddress)) delete lineToAddress[Number(k)];
+      for (const k of Object.keys(addressToLine)) delete addressToLine[Number(k)];
+      for (const k of Object.keys(lineToSource)) delete lineToSource[Number(k)];
 
-      const pl = this.tokenizeLine(lineNum, raw, clean, currentSection, diagnostics);
-      if (!pl) continue;
+      codeOrgOffset = isSegmented ? 0x0000 : DEFAULT_COM_ORG;
+      codeOrgSeen = false;
+      codePc = codeOrgOffset;
+      dataPc = 0x0000;
+      stackSize = isSegmented ? 0x0100 : 0xfffe;
+      currentSection = 'CODE';
+      entryLabel = null;
+      parsedLines.length = 0;
+      labelOnlyLineNumbers.clear();
+      openProcs.length = 0;
+
+      for (let i = 0; i < lines.length; i++) {
+        const lineNum = i + 1;
+        const raw = lines[i];
+        const clean = stripComment(raw).trim();
+        if (!clean || clean.startsWith('#')) continue;
+
+        const pl = this.tokenizeLine(lineNum, raw, clean, currentSection, diagnostics);
+        if (!pl) continue;
 
       const activePc = (): number => (currentSection === 'DATA' ? dataPc : codePc);
       const setActivePc = (val: number): void => {
@@ -231,6 +279,9 @@ export class Assembler8086 {
       }
 
       if (!pl.mnemonic) {
+        if (pl.label) {
+          labelOnlyLineNumbers.add(lineNum);
+        }
         continue;
       }
 
@@ -281,7 +332,26 @@ export class Assembler8086 {
         continue;
       }
 
-      if (mnem === 'ENDS' || mnem === 'ENDP') {
+      if (mnem === 'ENDS') {
+        continue;
+      }
+
+      if (mnem === 'ENDP') {
+        const endName = (pl.varName ?? pl.operands[0] ?? '').toUpperCase();
+        if (openProcs.length > 0) {
+          const top = openProcs[openProcs.length - 1];
+          if (!endName || top.name === endName) {
+            openProcs.pop();
+          } else {
+            diagnostics.push({
+              lineNumber: lineNum,
+              severity: 'WARNING',
+              message: `ENDP '${endName}' no coincide con el procedimiento abierto '${top.name}' (línea ${top.line}).`,
+              suggestion: `Usa '${top.name} ENDP' para cerrar el procedimiento.`,
+              sourceLine: raw,
+            });
+          }
+        }
         continue;
       }
 
@@ -299,6 +369,7 @@ export class Assembler8086 {
             continue;
           }
           symbols.set(procKey, codePc);
+          openProcs.push({ name: procKey, line: lineNum, raw });
         }
         continue;
       }
@@ -333,11 +404,23 @@ export class Assembler8086 {
           });
           continue;
         }
-        const val = parseNumberLiteral(pl.operands[0]);
+        const rawOrg = pl.operands[0].trim();
+        if (/^0*100$/.test(rawOrg)) {
+          diagnostics.push({
+            lineNumber: lineNum,
+            severity: 'WARNING',
+            category: 'LOGIC',
+            message: `'ORG ${rawOrg}' sin sufijo 'h' se interpreta como ${Number.parseInt(rawOrg, 10)} decimal (0064h), no como 0100h de un programa .COM.`,
+            suggestion: `El programa compilará en 0064h; si buscas el inicio estándar .COM escribe 'ORG 100h'.`,
+            sourceLine: raw,
+          });
+        }
+        const val = parseNumberLiteral(rawOrg);
         if (!val.valid) {
           diagnostics.push({
             lineNumber: lineNum,
             severity: 'ERROR',
+            category: 'COMPILATION',
             message: val.errorMessage!,
             suggestion: val.suggestion!,
             sourceLine: raw,
@@ -363,18 +446,20 @@ export class Assembler8086 {
           });
           continue;
         }
-        const val = parseNumberLiteral(pl.operands[0]);
-        if (!val.valid) {
-          diagnostics.push({
-            lineNumber: lineNum,
-            severity: 'ERROR',
-            message: val.errorMessage!,
-            suggestion: val.suggestion!,
-            sourceLine: raw,
-          });
+        symbols.set('$', activePc());
+        const exprRes = tryEvalSymbolExpr(pl.operands[0], symbols, false);
+        if (exprRes.ok) {
+          symbols.set(pl.varName.toUpperCase(), exprRes.value & 0xffff);
           continue;
         }
-        symbols.set(pl.varName.toUpperCase(), val.value);
+        const val = parseNumberLiteral(pl.operands[0]);
+        diagnostics.push({
+          lineNumber: lineNum,
+          severity: 'ERROR',
+          message: val.errorMessage ?? `Expresión inválida en ${mnem}: '${pl.operands[0]}'.`,
+          suggestion: val.suggestion ?? 'Usa un valor numérico o expresión con símbolos definidos (ej. LEN EQU $ - msg).',
+          sourceLine: raw,
+        });
         continue;
       }
 
@@ -397,7 +482,8 @@ export class Assembler8086 {
           symbols.set(varKey, pcNow);
           variableSizes.set(varKey, isWord ? 'WORD' : 'BYTE');
         }
-        const data = this.encodeDataDirective(pl, isWord, lineNum, diagnostics);
+        symbols.set('$', pcNow);
+        const data = this.encodeDataDirective(pl, isWord, symbols, true, lineNum, diagnostics);
         pl.address = pcNow;
         pl.dataBytes = data;
         parsedLines.push(pl);
@@ -415,11 +501,73 @@ export class Assembler8086 {
       addressToLine[codePc] = lineNum;
       lineToSource[lineNum] = clean;
 
-      const tentative = this.encodeInstruction(pl, symbols, variableSizes, true, lineNum, diagnostics);
+      symbols.set('$', codePc);
+      const tentative = this.encodeInstruction(
+        pl,
+        symbols,
+        variableSizes,
+        true,
+        lineNum,
+        diagnostics,
+        expandedRel8Lines,
+      );
       if (tentative !== null) {
+        if (expandedRel8Lines.has(lineNum)) {
+          if (tentative.length === 5) {
+            addressToLine[(codePc + 2) & 0xffff] = lineNum;
+          } else if (tentative.length === 7) {
+            addressToLine[(codePc + 2) & 0xffff] = lineNum;
+            addressToLine[(codePc + 4) & 0xffff] = lineNum;
+          }
+        }
         codePc = (codePc + tentative.length) & 0xffff;
       }
       parsedLines.push(pl);
+    }
+    symbols.delete('$');
+
+      // Comprobar si algún salto condicional Jcc o LOOP/JCXZ excede -128..+127 y expandirlo automáticamente
+      let expandedAdded = false;
+      if (!hasErrors(diagnostics)) {
+        for (const pl of parsedLines) {
+          if (pl.section !== 'CODE' || pl.dataBytes !== null) continue;
+          const mnemUpper = (pl.mnemonic ?? '').toUpperCase();
+          const isRel8 =
+            mnemUpper in JCC_OPCODES ||
+            mnemUpper === 'LOOP' ||
+            mnemUpper === 'LOOPE' ||
+            mnemUpper === 'LOOPZ' ||
+            mnemUpper === 'LOOPNE' ||
+            mnemUpper === 'LOOPNZ' ||
+            mnemUpper === 'JCXZ';
+          if (!isRel8 || expandedRel8Lines.has(pl.lineNumber) || pl.operands.length !== 1) {
+            continue;
+          }
+          const rawOp = pl.operands[0].trim();
+          if (/^SHORT\s+/i.test(rawOp)) continue;
+          const targetAddr = symbols.get(rawOp.toUpperCase());
+          if (targetAddr === undefined) continue;
+          const rel = toSigned16(targetAddr - ((pl.address + 2) & 0xffff));
+          if (rel < -128 || rel > 127) {
+            expandedRel8Lines.add(pl.lineNumber);
+            expandedAdded = true;
+          }
+        }
+      }
+      if (!expandedAdded) {
+        break;
+      }
+    }
+
+    for (const unclosed of openProcs) {
+      diagnostics.push({
+        lineNumber: unclosed.line,
+        severity: 'WARNING',
+        category: 'LOGIC',
+        message: `El procedimiento '${unclosed.name}' no se cerró con ENDP.`,
+        suggestion: `Agrega '${unclosed.name} ENDP' al finalizar el procedimiento.`,
+        sourceLine: unclosed.raw,
+      });
     }
 
     let initialIp = codeOrgOffset;
@@ -449,6 +597,11 @@ export class Assembler8086 {
         initialIp,
         initialSp: stackSize,
         usesAtData,
+        usesIoPorts: false,
+        usesConsoleOutput: false,
+        usesKeyboardInput: false,
+        usedPorts: [],
+        declaredPeripherals,
         machineCode: new Uint8Array(0),
         dataCode: new Uint8Array(0),
         symbolTable: Object.fromEntries(symbols),
@@ -462,6 +615,11 @@ export class Assembler8086 {
     // PASADA 2: codificar definitivamente con todos los símbolos resueltos
     const codeOut: number[] = [];
     const dataOut: number[] = [];
+    const usedPortsSet = new Set<number>();
+    let usesIoPorts = false;
+    let usesConsoleOutput = false;
+    let usesKeyboardInput = false;
+    let lastAhLiteral: number | null = null;
     let codeCursor = codeOrgOffset;
     let dataCursor = 0;
 
@@ -474,13 +632,66 @@ export class Assembler8086 {
         cursor++;
       }
 
+      symbols.set('$', pl.address);
       if (pl.dataBytes !== null) {
-        for (const b of pl.dataBytes) {
+        const isWord = (pl.mnemonic ?? '').toUpperCase() === 'DW';
+        const finalData = isWord
+          ? this.encodeDataDirective(pl, true, symbols, false, pl.lineNumber, diagnostics)
+          : pl.dataBytes;
+        for (const b of finalData) {
           targetBuf.push(b & 0xff);
         }
-        cursor += pl.dataBytes.length;
+        cursor += finalData.length;
       } else {
-        const bytes = this.encodeInstruction(pl, symbols, variableSizes, false, pl.lineNumber, diagnostics);
+        const mnemUpper = (pl.mnemonic ?? '').toUpperCase();
+        if (mnemUpper === 'MOV' && pl.operands.length === 2) {
+          const dst = pl.operands[0].trim().toUpperCase();
+          const srcLit = parseNumberLiteral(pl.operands[1]);
+          if (dst === 'AH' && srcLit.valid) {
+            lastAhLiteral = srcLit.value & 0xff;
+          } else if (dst === 'AX' && srcLit.valid) {
+            lastAhLiteral = (srcLit.value >> 8) & 0xff;
+          }
+        } else if (mnemUpper === 'INT' && pl.operands[0]) {
+          const intLit = parseNumberLiteral(pl.operands[0]);
+          const intNum = intLit.valid ? intLit.value & 0xff : -1;
+          if (intNum === 0x10) {
+            usesConsoleOutput = true;
+          } else if (intNum === 0x16) {
+            usesKeyboardInput = true;
+          } else if (intNum === 0x21) {
+            usesConsoleOutput = true;
+            if (
+              lastAhLiteral === 0x01 ||
+              lastAhLiteral === 0x06 ||
+              lastAhLiteral === 0x07 ||
+              lastAhLiteral === 0x08 ||
+              lastAhLiteral === 0x0a ||
+              lastAhLiteral === 0x0c
+            ) {
+              usesKeyboardInput = true;
+            }
+          }
+        }
+        if (mnemUpper === 'IN' || mnemUpper === 'OUT') {
+          usesIoPorts = true;
+          const portTok = mnemUpper === 'IN' ? pl.operands[1] : pl.operands[0];
+          const portParsed = portTok ? parseNumberLiteral(portTok) : null;
+          if (portParsed?.valid) {
+            usedPortsSet.add(portParsed.value & 0xffff);
+          } else if (portTok && symbols.has(portTok.trim().toUpperCase())) {
+            usedPortsSet.add(symbols.get(portTok.trim().toUpperCase())! & 0xffff);
+          }
+        }
+        const bytes = this.encodeInstruction(
+          pl,
+          symbols,
+          variableSizes,
+          false,
+          pl.lineNumber,
+          diagnostics,
+          expandedRel8Lines,
+        );
         if (bytes !== null) {
           for (const b of bytes) {
             targetBuf.push(b & 0xff);
@@ -495,6 +706,18 @@ export class Assembler8086 {
         codeCursor = cursor;
       }
     }
+    symbols.delete('$');
+
+    if (!hasErrors(diagnostics)) {
+      this.runLogicalChecks(
+        parsedLines,
+        labelOnlyLineNumbers,
+        symbols,
+        programType,
+        usesAtData,
+        diagnostics,
+      );
+    }
 
     const ok = !hasErrors(diagnostics);
     return {
@@ -507,6 +730,11 @@ export class Assembler8086 {
       initialIp,
       initialSp: stackSize,
       usesAtData,
+      usesIoPorts,
+      usesConsoleOutput,
+      usesKeyboardInput,
+      usedPorts: Array.from(usedPortsSet),
+      declaredPeripherals,
       machineCode: ok ? new Uint8Array(codeOut) : new Uint8Array(0),
       dataCode: ok ? new Uint8Array(dataOut) : new Uint8Array(0),
       symbolTable: Object.fromEntries(symbols),
@@ -626,6 +854,8 @@ export class Assembler8086 {
   private encodeDataDirective(
     pl: ParsedLine,
     isWord: boolean,
+    symbols: ReadonlyMap<string, number>,
+    pass1: boolean,
     lineNum: number,
     diagnostics: AsmDiagnostic[],
   ): number[] {
@@ -702,15 +932,19 @@ export class Assembler8086 {
         continue;
       }
 
+      if (isWord) {
+        const cleanItem = item.replace(/^OFFSET\s+/i, '').trim();
+        const exprRes = tryEvalSymbolExpr(cleanItem, symbols, pass1);
+        if (exprRes.ok) {
+          writeWord(bytes, exprRes.unresolved ? 0 : exprRes.value);
+          continue;
+        }
+      }
+
       const res = parseNumberLiteral(item);
       if (!res.valid) {
-        diagnostics.push({
-          lineNumber: lineNum,
-          severity: 'ERROR',
-          message: res.errorMessage!,
-          suggestion: res.suggestion!,
-          sourceLine: pl.rawLine,
-        });
+        addError(diagnostics, pass1, lineNum, res.errorMessage!, res.suggestion!, pl.rawLine);
+        if (isWord) writeWord(bytes, 0);
         continue;
       }
       if (isWord) {
@@ -730,6 +964,7 @@ export class Assembler8086 {
     pass1: boolean,
     lineNum: number,
     diagnostics: AsmDiagnostic[],
+    expandedRel8Lines: ReadonlySet<number>,
   ): number[] | null {
     const mnem = (pl.mnemonic ?? '').toUpperCase();
     const out: number[] = [...pl.prefixBytes];
@@ -782,6 +1017,41 @@ export class Assembler8086 {
         return singleByte(0xfc, pl, lineNum, diagnostics, pass1, out);
       case 'STD':
         return singleByte(0xfd, pl, lineNum, diagnostics, pass1, out);
+      case 'IRET':
+        return singleByte(0xcf, pl, lineNum, diagnostics, pass1, out);
+      case 'RETF':
+        return singleByte(0xcb, pl, lineNum, diagnostics, pass1, out);
+      case 'INT3':
+        return singleByte(0xcc, pl, lineNum, diagnostics, pass1, out);
+      case 'INTO':
+        return singleByte(0xce, pl, lineNum, diagnostics, pass1, out);
+      case 'DAA':
+        return singleByte(0x27, pl, lineNum, diagnostics, pass1, out);
+      case 'DAS':
+        return singleByte(0x2f, pl, lineNum, diagnostics, pass1, out);
+      case 'AAA':
+        return singleByte(0x37, pl, lineNum, diagnostics, pass1, out);
+      case 'AAS':
+        return singleByte(0x3f, pl, lineNum, diagnostics, pass1, out);
+      case 'SAHF':
+        return singleByte(0x9e, pl, lineNum, diagnostics, pass1, out);
+      case 'LAHF':
+        return singleByte(0x9f, pl, lineNum, diagnostics, pass1, out);
+      case 'XLAT':
+      case 'XLATB':
+        return singleByte(0xd7, pl, lineNum, diagnostics, pass1, out);
+      case 'AAM':
+        if (pl.operands.length > 0) {
+          addError(diagnostics, pass1, lineNum, 'AAM no lleva operandos.', 'Elimina los argumentos después de AAM.', pl.rawLine);
+          return null;
+        }
+        return [...out, 0xd4, 0x0a];
+      case 'AAD':
+        if (pl.operands.length > 0) {
+          addError(diagnostics, pass1, lineNum, 'AAD no lleva operandos.', 'Elimina los argumentos después de AAD.', pl.rawLine);
+          return null;
+        }
+        return [...out, 0xd5, 0x0a];
       case 'RET': {
         if (pl.operands.length === 0) {
           out.push(0xc3);
@@ -819,7 +1089,15 @@ export class Assembler8086 {
 
     // Saltos condicionales Jcc
     if (mnem in JCC_OPCODES) {
-      return this.encodeRelative8Jump(JCC_OPCODES[mnem], pl, symbols, pass1, lineNum, diagnostics);
+      return this.encodeRelative8Jump(
+        JCC_OPCODES[mnem],
+        pl,
+        symbols,
+        pass1,
+        lineNum,
+        diagnostics,
+        expandedRel8Lines,
+      );
     }
 
     if (mnem === 'LOOP' || mnem === 'LOOPE' || mnem === 'LOOPZ' || mnem === 'LOOPNE' || mnem === 'LOOPNZ' || mnem === 'JCXZ') {
@@ -831,7 +1109,7 @@ export class Assembler8086 {
             : mnem === 'LOOP'
               ? 0xe2
               : 0xe3;
-      return this.encodeRelative8Jump(opc, pl, symbols, pass1, lineNum, diagnostics);
+      return this.encodeRelative8Jump(opc, pl, symbols, pass1, lineNum, diagnostics, expandedRel8Lines);
     }
 
     if (mnem === 'JMP' || mnem === 'CALL') {
@@ -840,6 +1118,19 @@ export class Assembler8086 {
 
     if (mnem === 'INT') {
       if (!checkOperandCount(pl, 1, pass1, lineNum, diagnostics)) return null;
+      const rawInt = pl.operands[0].trim();
+      if (!pass1 && /^[0-9]{2,}$/.test(rawInt)) {
+        const decVal = Number.parseInt(rawInt, 10);
+        const hexEquiv = (decVal & 0xff).toString(16).toUpperCase().padStart(2, '0');
+        diagnostics.push({
+          lineNumber: lineNum,
+          severity: 'WARNING',
+          category: 'LOGIC',
+          message: `'INT ${rawInt}' no tiene sufijo 'h': se ejecutará como ${decVal} decimal (INT ${hexEquiv}h) en lugar de INT ${rawInt}h.`,
+          suggestion: `El programa compilará y ejecutará INT ${hexEquiv}h; si querías la interrupción DOS/BIOS escribe 'INT ${rawInt}h'.`,
+          sourceLine: pl.rawLine,
+        });
+      }
       const op = this.parseOp(pl.operands[0], symbols, variableSizes, pass1, lineNum, pl.rawLine, diagnostics);
       if (!op) return null;
       if (op.kind !== 'IMMEDIATE') {
@@ -887,12 +1178,84 @@ export class Assembler8086 {
       return this.encodeTest(pl, symbols, variableSizes, pass1, lineNum, diagnostics);
     }
 
+    if (mnem === 'IN') {
+      return this.encodeInOut(true, pl, symbols, variableSizes, pass1, lineNum, diagnostics);
+    }
+
+    if (mnem === 'OUT') {
+      return this.encodeInOut(false, pl, symbols, variableSizes, pass1, lineNum, diagnostics);
+    }
+
     addError(
       diagnostics,
       pass1,
       lineNum,
       `Instrucción o directiva desconocida: '${pl.mnemonic}'.`,
-      'Revisa la ortografía del mnemónico 8086 (ej. MOV, ADD, SUB, CMP, JMP, INT).',
+      'Revisa la ortografía del mnemónico 8086 (ej. MOV, ADD, SUB, CMP, JMP, INT, IN, OUT).',
+      pl.rawLine,
+    );
+    return null;
+  }
+
+  private encodeInOut(
+    isIn: boolean,
+    pl: ParsedLine,
+    symbols: ReadonlyMap<string, number>,
+    varSizes: ReadonlyMap<string, SizeHint>,
+    pass1: boolean,
+    lineNum: number,
+    diagnostics: AsmDiagnostic[],
+  ): number[] | null {
+    if (!checkOperandCount(pl, 2, pass1, lineNum, diagnostics)) return null;
+    const op0 = this.parseOp(pl.operands[0], symbols, varSizes, pass1, lineNum, pl.rawLine, diagnostics);
+    const op1 = this.parseOp(pl.operands[1], symbols, varSizes, pass1, lineNum, pl.rawLine, diagnostics);
+    if (!op0 || !op1) return null;
+
+    const accOp = isIn ? op0 : op1;
+    const portOp = isIn ? op1 : op0;
+
+    if (accOp.kind !== 'REGISTER' || (accOp.register !== 'AL' && accOp.register !== 'AX')) {
+      addError(
+        diagnostics,
+        pass1,
+        lineNum,
+        `${isIn ? 'IN' : 'OUT'} solo puede usar AL (8 bits) o AX (16 bits) como acumulador.`,
+        isIn ? 'Ejemplo: IN AL, 7Dh o IN AX, 4' : 'Ejemplo: OUT 4, AX o OUT 7Fh, AL',
+        pl.rawLine,
+      );
+      return null;
+    }
+    const is16 = accOp.register === 'AX';
+
+    if (portOp.kind === 'REGISTER' && portOp.register === 'DX') {
+      return [isIn ? (is16 ? 0xed : 0xec) : is16 ? 0xef : 0xee];
+    }
+
+    if (portOp.kind === 'IMMEDIATE') {
+      if (pass1 && portOp.unresolvedSymbol !== null) {
+        return [isIn ? (is16 ? 0xe5 : 0xe4) : is16 ? 0xe7 : 0xe6, 0];
+      }
+      const pVal = portOp.immediateValue;
+      if (pVal < 0 || pVal > 255) {
+        addError(
+          diagnostics,
+          pass1,
+          lineNum,
+          `El puerto inmediato ${pVal} debe estar entre 0 y 255 (0FFh).`,
+          'Para puertos mayores a 255, carga el número en DX y usa IN/OUT con DX.',
+          pl.rawLine,
+        );
+        return null;
+      }
+      return [isIn ? (is16 ? 0xe5 : 0xe4) : is16 ? 0xe7 : 0xe6, pVal & 0xff];
+    }
+
+    addError(
+      diagnostics,
+      pass1,
+      lineNum,
+      `Puerto inválido en ${isIn ? 'IN' : 'OUT'}: debe ser una constante (0..255) o el registro DX.`,
+      isIn ? 'Ejemplo: IN AL, 0A0h o IN AL, DX' : 'Ejemplo: OUT 0A2h, AL o OUT DX, AL',
       pl.rawLine,
     );
     return null;
@@ -1363,36 +1726,82 @@ export class Assembler8086 {
     pass1: boolean,
     lineNum: number,
     diagnostics: AsmDiagnostic[],
+    expandedRel8Lines: ReadonlySet<number>,
   ): number[] | null {
     if (!checkOperandCount(pl, 1, pass1, lineNum, diagnostics)) return null;
-    const target = pl.operands[0].trim().toUpperCase();
+    const rawOp = pl.operands[0].trim();
+    const explicitShort = /^SHORT\s+/i.test(rawOp);
+    const targetStr = explicitShort ? rawOp.replace(/^SHORT\s+/i, '').trim() : rawOp;
+    const target = targetStr.toUpperCase();
+    const isJcc = opcode >= 0x70 && opcode <= 0x7f;
+    const isExpanded = !explicitShort && expandedRel8Lines.has(lineNum);
+
     if (pass1) {
+      if (isExpanded) {
+        return isJcc
+          ? [opcode ^ 0x01, 0x03, 0xe9, 0, 0]
+          : [opcode, 0x02, 0xeb, 0x03, 0xe9, 0, 0];
+      }
       return [opcode, 0];
     }
+
     const targetAddr = symbols.get(target);
     if (targetAddr === undefined) {
       addError(
         diagnostics,
         false,
         lineNum,
-        `Etiqueta de salto no definida: '${pl.operands[0]}'.`,
-        `Verifica que la etiqueta exista con ':' al final (ej. ${pl.operands[0]}:).`,
+        `Etiqueta de salto no definida: '${targetStr}'.`,
+        `Verifica que la etiqueta exista con ':' al final (ej. ${targetStr}:).`,
         pl.rawLine,
       );
       return null;
     }
+
+    if (isExpanded) {
+      if (isJcc) {
+        // Salto invertido corto (+3) sobre JMP near (E9 rel16) para alcanzar cualquier dirección en .COM/.EXE
+        const nextIpAfterJmp = (pl.address + 5) & 0xffff;
+        const rel16 = (targetAddr - nextIpAfterJmp) & 0xffff;
+        const out = [opcode ^ 0x01, 0x03, 0xe9];
+        writeWord(out, rel16);
+        return out;
+      }
+      // LOOP/JCXZ extendido: [opc +2] [JMP SHORT +3] [JMP near target]
+      const nextIpAfterJmp = (pl.address + 7) & 0xffff;
+      const rel16 = (targetAddr - nextIpAfterJmp) & 0xffff;
+      const out = [opcode, 0x02, 0xeb, 0x03, 0xe9];
+      writeWord(out, rel16);
+      return out;
+    }
+
     const nextIp = (pl.address + 2) & 0xffff;
     const rel = toSigned16(targetAddr - nextIp);
     if (rel < -128 || rel > 127) {
-      addError(
-        diagnostics,
-        false,
-        lineNum,
-        `Salto condicional fuera de rango (${rel} bytes; límite -128..127).`,
-        'Invierte la condición hacia una etiqueta cercana y usa JMP para saltos largos.',
-        pl.rawLine,
-      );
-      return null;
+      if (explicitShort) {
+        addError(
+          diagnostics,
+          false,
+          lineNum,
+          `Salto SHORT fuera de rango (${rel} bytes; límite -128..127).`,
+          'Quita la palabra SHORT para permitir la expansión automática a salto cercano.',
+          pl.rawLine,
+        );
+        return null;
+      }
+      // Respaldo por si llegase sin marcar en Pass 1
+      if (isJcc) {
+        const nextIpAfterJmp = (pl.address + 5) & 0xffff;
+        const rel16 = (targetAddr - nextIpAfterJmp) & 0xffff;
+        const out = [opcode ^ 0x01, 0x03, 0xe9];
+        writeWord(out, rel16);
+        return out;
+      }
+      const nextIpAfterJmp = (pl.address + 7) & 0xffff;
+      const rel16 = (targetAddr - nextIpAfterJmp) & 0xffff;
+      const out = [opcode, 0x02, 0xeb, 0x03, 0xe9];
+      writeWord(out, rel16);
+      return out;
     }
     return [opcode, rel & 0xff];
   }
@@ -1408,11 +1817,83 @@ export class Assembler8086 {
   ): number[] | null {
     if (!checkOperandCount(pl, 1, pass1, lineNum, diagnostics)) return null;
     const rawOp = pl.operands[0].trim();
-    const shortJump = !isCall && /^SHORT\s+/i.test(rawOp);
-    const targetStr = shortJump ? rawOp.replace(/^SHORT\s+/i, '').trim() : rawOp;
+
+    let explicitFar = false;
+    let explicitNear = false;
+    let shortJump = false;
+    let targetStr = rawOp;
+
+    if (!isCall && /^SHORT\s+/i.test(targetStr)) {
+      shortJump = true;
+      targetStr = targetStr.replace(/^SHORT\s+/i, '').trim();
+    } else if (/^(?:FAR\s+PTR|FAR|DWORD\s+PTR)\s+/i.test(targetStr)) {
+      explicitFar = true;
+      targetStr = targetStr.replace(/^(?:FAR\s+PTR|FAR|DWORD\s+PTR)\s+/i, '').trim();
+    } else if (/^(?:NEAR\s+PTR|NEAR)\s+/i.test(targetStr)) {
+      explicitNear = true;
+      targetStr = targetStr.replace(/^(?:NEAR\s+PTR|NEAR)\s+/i, '').trim();
+    }
+
+    // Direct far pointer literal/symbol: seg:off (e.g. 0700h:0200h or 0F000h:0FFF0h)
+    const colonIdx = targetStr.indexOf(':');
+    if (colonIdx > 0 && !targetStr.includes('[')) {
+      const segPart = targetStr.slice(0, colonIdx).trim();
+      const offPart = targetStr.slice(colonIdx + 1).trim();
+      const maybeSegReg = parseRegister(segPart);
+      if (!maybeSegReg || !isSegmentRegister(maybeSegReg)) {
+        if (shortJump || explicitNear) {
+          addError(
+            diagnostics,
+            pass1,
+            lineNum,
+            'Un destino seg:off siempre es un salto lejano (FAR), no SHORT/NEAR.',
+            'Usa JMP FAR seg:off o CALL FAR seg:off.',
+            pl.rawLine,
+          );
+          return null;
+        }
+        if (pass1) {
+          return [isCall ? 0x9a : 0xea, 0, 0, 0, 0];
+        }
+        const segVal = tryEvalSymbolExpr(segPart, symbols, false);
+        const offVal = tryEvalSymbolExpr(offPart, symbols, false);
+        if (!segVal.ok || !offVal.ok) {
+          addError(
+            diagnostics,
+            false,
+            lineNum,
+            `Dirección FAR inválida en '${rawOp}'.`,
+            'Usa segmento:desplazamiento válidos, por ejemplo JMP 0700h:0200h o CALL 0700h:subrutina.',
+            pl.rawLine,
+          );
+          return null;
+        }
+        const out = [isCall ? 0x9a : 0xea];
+        writeWord(out, offVal.value & 0xffff);
+        writeWord(out, segVal.value & 0xffff);
+        return out;
+      }
+    }
 
     const target = this.parseOp(targetStr, symbols, varSizes, pass1, lineNum, pl.rawLine, diagnostics);
     if (!target) return null;
+
+    if (explicitFar) {
+      if (target.kind !== 'MEMORY') {
+        addError(
+          diagnostics,
+          pass1,
+          lineNum,
+          `${isCall ? 'CALL' : 'JMP'} FAR indirecto requiere un puntero de 32 bits en memoria (DWORD).`,
+          `Ejemplo: ${isCall ? 'CALL' : 'JMP'} DWORD PTR [BX]`,
+          pl.rawLine,
+        );
+        return null;
+      }
+      const out: number[] = [];
+      emitModRm(out, 0xff, isCall ? 3 : 5, target, pass1);
+      return out;
+    }
 
     if (target.kind === 'REGISTER' || target.kind === 'MEMORY') {
       if (target.sizeHint === 'BYTE') {
@@ -1459,6 +1940,387 @@ export class Assembler8086 {
       return null;
     }
     return outcome.operand;
+  }
+
+  private runLogicalChecks(
+    parsedLines: readonly ParsedLine[],
+    labelOnlyLineNumbers: ReadonlySet<number>,
+    symbols: ReadonlyMap<string, number>,
+    programType: ProgramType,
+    usesAtData: boolean,
+    diagnostics: AsmDiagnostic[],
+  ): void {
+    const SUPPORTED_INT21_FUNCS = new Set<number>([
+      0x01, 0x02, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+      0x0e, 0x19, 0x25, 0x2a, 0x2c, 0x35,
+      0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x47, 0x4c, 0x56,
+    ]);
+
+    // 1. Recolectar bytes de símbolos DB (incluyendo líneas DB contiguas sin nuevo nombre)
+    const dbSymbolBytes = new Map<string, number[]>();
+    let activeDbSym: string | null = null;
+    for (const pl of parsedLines) {
+      if (pl.dataBytes !== null && (pl.mnemonic ?? '').toUpperCase() === 'DB') {
+        if (pl.varName) {
+          activeDbSym = pl.varName.toUpperCase();
+          dbSymbolBytes.set(activeDbSym, [...pl.dataBytes]);
+        } else if (activeDbSym) {
+          const existing = dbSymbolBytes.get(activeDbSym);
+          if (existing) existing.push(...pl.dataBytes);
+        }
+      } else {
+        activeDbSym = null;
+      }
+    }
+
+    const regConst = new Map<string, number>();
+    let dxSymbol: string | null = null;
+    let ahEverSet = false;
+    let dsWritten = false;
+    let prevLineNumber = 0;
+    let prevCodeInstr: ParsedLine | null = null;
+    let prevCodeAhBeforeInt: number | undefined = undefined;
+    let prevIntNumber: number | undefined = undefined;
+
+    const setReg16 = (reg16: string, val: number | null) => {
+      const u = val === null ? null : val & 0xffff;
+      if (u === null) {
+        regConst.delete(reg16);
+      } else {
+        regConst.set(reg16, u);
+      }
+      if (reg16 === 'AX') {
+        if (u === null) {
+          regConst.delete('AH');
+          regConst.delete('AL');
+        } else {
+          regConst.set('AH', (u >> 8) & 0xff);
+          regConst.set('AL', u & 0xff);
+          ahEverSet = true;
+        }
+      } else if (reg16 === 'BX') {
+        if (u === null) {
+          regConst.delete('BH');
+          regConst.delete('BL');
+        } else {
+          regConst.set('BH', (u >> 8) & 0xff);
+          regConst.set('BL', u & 0xff);
+        }
+      } else if (reg16 === 'CX') {
+        if (u === null) {
+          regConst.delete('CH');
+          regConst.delete('CL');
+        } else {
+          regConst.set('CH', (u >> 8) & 0xff);
+          regConst.set('CL', u & 0xff);
+        }
+      } else if (reg16 === 'DX') {
+        dxSymbol = null;
+        if (u === null) {
+          regConst.delete('DH');
+          regConst.delete('DL');
+        } else {
+          regConst.set('DH', (u >> 8) & 0xff);
+          regConst.set('DL', u & 0xff);
+        }
+      }
+    };
+
+    const setReg8 = (reg8: string, val: number | null) => {
+      const u = val === null ? null : val & 0xff;
+      if (u === null) {
+        regConst.delete(reg8);
+      } else {
+        regConst.set(reg8, u);
+        if (reg8 === 'AH') ahEverSet = true;
+      }
+      const pair =
+        reg8 === 'AH' || reg8 === 'AL'
+          ? 'AX'
+          : reg8 === 'BH' || reg8 === 'BL'
+            ? 'BX'
+            : reg8 === 'CH' || reg8 === 'CL'
+              ? 'CX'
+              : 'DX';
+      if (pair === 'DX') dxSymbol = null;
+      const hi = regConst.get(`${pair[0]}H`);
+      const lo = regConst.get(`${pair[0]}L`);
+      if (hi !== undefined && lo !== undefined) {
+        regConst.set(pair, ((hi & 0xff) << 8) | (lo & 0xff));
+      } else {
+        regConst.delete(pair);
+      }
+    };
+
+    const invalidateReg = (r: string) => {
+      const u = r.toUpperCase();
+      if (u === 'AH' || u === 'AL' || u === 'BH' || u === 'BL' || u === 'CH' || u === 'CL' || u === 'DH' || u === 'DL') {
+        setReg8(u, null);
+      } else {
+        setReg16(u, null);
+      }
+    };
+
+    const isTerminator = (pl: ParsedLine, ahAtInt: number | undefined, intNum: number | undefined): boolean => {
+      const m = (pl.mnemonic ?? '').toUpperCase();
+      if (m === 'HLT' || m === 'RET' || m === 'RETF' || m === 'IRET' || m === 'JMP' || m === '.EXIT') {
+        return true;
+      }
+      if (m === 'INT') {
+        if (intNum === 0x20) return true;
+        if (intNum === 0x21 && ahAtInt === 0x4c) return true;
+      }
+      return false;
+    };
+
+    for (const pl of parsedLines) {
+      if (pl.section !== 'CODE') continue;
+
+      if (pl.dataBytes !== null) {
+        if (prevCodeInstr && !isTerminator(prevCodeInstr, prevCodeAhBeforeInt, prevIntNumber)) {
+          diagnostics.push({
+            lineNumber: prevCodeInstr.lineNumber,
+            severity: 'WARNING',
+            category: 'LOGIC',
+            message: `La ejecución continúa directo hacia los datos '${pl.varName ?? 'DB/DW'}' sin detenerse.`,
+            suggestion: "Agrega 'RET', 'INT 20h', 'MOV AX, 4C00h' + 'INT 21h' o 'HLT' antes de declarar datos.",
+            sourceLine: prevCodeInstr.rawLine,
+          });
+        }
+        prevCodeInstr = null;
+        continue;
+      }
+
+      // Si hubo etiqueta en esta línea o una línea de etiqueta sola antes, limpiar constantes lineales
+      let crossedLabel = pl.label !== null;
+      if (!crossedLabel) {
+        for (let ln = prevLineNumber + 1; ln < pl.lineNumber; ln++) {
+          if (labelOnlyLineNumbers.has(ln)) {
+            crossedLabel = true;
+            break;
+          }
+        }
+      }
+      if (crossedLabel) {
+        regConst.clear();
+        dxSymbol = null;
+      }
+      prevLineNumber = pl.lineNumber;
+
+      const mnem = (pl.mnemonic ?? '').toUpperCase();
+      const op0 = pl.operands[0]?.trim() ?? '';
+      const op1 = pl.operands[1]?.trim() ?? '';
+      const op0U = op0.toUpperCase();
+      const op1U = op1.toUpperCase();
+
+      if (mnem === 'MOV' && op0U === 'DS') dsWritten = true;
+      if (mnem === 'POP' && op0U === 'DS') dsWritten = true;
+      if (mnem === 'LDS') dsWritten = true;
+
+      // Comprobación lógica: DIV / IDIV por cero
+      if ((mnem === 'DIV' || mnem === 'IDIV') && op0U) {
+        if (regConst.get(op0U) === 0) {
+          diagnostics.push({
+            lineNumber: pl.lineNumber,
+            severity: 'WARNING',
+            category: 'LOGIC',
+            message: `Posible división por cero en tiempo de ejecución: el divisor '${op0U}' vale 0 antes de '${mnem} ${op0}'.`,
+            suggestion: `Asigna un valor distinto de cero a '${op0U}' antes de ejecutar ${mnem}.`,
+            sourceLine: pl.rawLine,
+          });
+        }
+        invalidateReg('AX');
+        if (op0U === 'BX' || op0U === 'CX' || op0U === 'DX' || op0U === 'SI' || op0U === 'DI' || op0U === 'BP' || op0U === 'SP') {
+          invalidateReg('DX');
+        }
+      }
+
+      // Comprobación lógica: INT 21h
+      let currentIntNum: number | undefined;
+      const ahBeforeThis = regConst.get('AH');
+      if (mnem === 'INT') {
+        const parsedInt = parseNumberLiteral(op0);
+        if (parsedInt.valid) {
+          currentIntNum = parsedInt.value & 0xff;
+          if (currentIntNum === 0x21) {
+            if (!ahEverSet) {
+              diagnostics.push({
+                lineNumber: pl.lineNumber,
+                severity: 'WARNING',
+                category: 'LOGIC',
+                message: 'Se invocó INT 21h sin asignar un número de función previo en AH o AX.',
+                suggestion: 'Asigna la función en AH antes de INT 21h (ej. MOV AH, 09h o MOV AX, 4C00h).',
+                sourceLine: pl.rawLine,
+              });
+            } else if (ahBeforeThis !== undefined) {
+              if (!SUPPORTED_INT21_FUNCS.has(ahBeforeThis)) {
+                const ahHex = ahBeforeThis.toString(16).toUpperCase().padStart(2, '0');
+                diagnostics.push({
+                  lineNumber: pl.lineNumber,
+                  severity: 'WARNING',
+                  category: 'LOGIC',
+                  message: `Función INT 21h / AH=${ahHex}h no reconocida en MS-DOS.`,
+                  suggestion: 'Usa una función DOS válida (ej. 01h, 02h, 09h, 0Ah, 4Ch).',
+                  sourceLine: pl.rawLine,
+                });
+              }
+              if (ahBeforeThis === 0x09 && dxSymbol !== null) {
+                const symBytes = dbSymbolBytes.get(dxSymbol);
+                if (symBytes && !symBytes.includes(0x24)) {
+                  diagnostics.push({
+                    lineNumber: pl.lineNumber,
+                    severity: 'WARNING',
+                    category: 'LOGIC',
+                    message: `La cadena '${dxSymbol}' usada con INT 21h (AH=09h) no termina en '$'. Al ejecutarse imprimirá memoria adicional.`,
+                    suggestion: `Agrega '$' al final de '${dxSymbol}' (ej. ${dxSymbol} DB 'Texto$').`,
+                    sourceLine: pl.rawLine,
+                  });
+                }
+              }
+            }
+          }
+        }
+        // INT puede modificar registros de retorno
+        invalidateReg('AX');
+        if (currentIntNum === 0x21 || currentIntNum === 0x33 || currentIntNum === 0x1a) {
+          invalidateReg('BX');
+          invalidateReg('CX');
+          invalidateReg('DX');
+        }
+      } else if (mnem === 'MOV') {
+        const is16 = ['AX', 'BX', 'CX', 'DX', 'SI', 'DI', 'BP', 'SP'].includes(op0U);
+        const is8 = ['AH', 'AL', 'BH', 'BL', 'CH', 'CL', 'DH', 'DL'].includes(op0U);
+        if (is16 || is8) {
+          const lit = parseNumberLiteral(op1);
+          if (lit.valid) {
+            if (is16) setReg16(op0U, lit.value);
+            else setReg8(op0U, lit.value);
+          } else if (regConst.has(op1U)) {
+            const cVal = regConst.get(op1U)!;
+            if (is16) setReg16(op0U, cVal);
+            else setReg8(op0U, cVal);
+          } else {
+            invalidateReg(op0U);
+            if (op0U === 'DX') {
+              const offMatch = /^OFFSET\s+([A-Za-z_.$?@][A-Za-z0-9_.$?@]*)$/i.exec(op1);
+              if (offMatch) {
+                dxSymbol = offMatch[1].toUpperCase();
+              }
+            }
+          }
+        }
+      } else if (mnem === 'LEA' && op0U === 'DX') {
+        setReg16('DX', null);
+        if (/^[A-Za-z_.$?@][A-Za-z0-9_.$?@]*$/.test(op1)) {
+          dxSymbol = op1.toUpperCase();
+        }
+      } else if ((mnem === 'XOR' || mnem === 'SUB') && op0U && op0U === op1U) {
+        if (['AX', 'BX', 'CX', 'DX', 'SI', 'DI', 'BP', 'SP'].includes(op0U)) {
+          setReg16(op0U, 0);
+        } else if (['AH', 'AL', 'BH', 'BL', 'CH', 'CL', 'DH', 'DL'].includes(op0U)) {
+          setReg8(op0U, 0);
+        }
+      } else if (
+        mnem === 'JMP' ||
+        mnem === 'CALL' ||
+        mnem === 'RET' ||
+        mnem === 'RETF' ||
+        mnem === 'IRET' ||
+        mnem.startsWith('J') ||
+        mnem.startsWith('LOOP')
+      ) {
+        regConst.clear();
+        dxSymbol = null;
+      } else if (op0U && ['AX', 'AH', 'AL', 'BX', 'BH', 'BL', 'CX', 'CH', 'CL', 'DX', 'DH', 'DL', 'SI', 'DI', 'BP', 'SP'].includes(op0U)) {
+        if (mnem !== 'CMP' && mnem !== 'TEST' && mnem !== 'PUSH') {
+          invalidateReg(op0U);
+        }
+      }
+
+      prevCodeInstr = pl;
+      prevCodeAhBeforeInt = ahBeforeThis;
+      prevIntNumber = currentIntNum;
+    }
+
+    // Detección estática de posibles bucles infinitos (JMP hacia atrás sin condición de salida o JMP $)
+    const codeInstrs = parsedLines.filter((p) => p.section === 'CODE' && p.dataBytes === null);
+    for (let idx = 0; idx < codeInstrs.length; idx++) {
+      const pl = codeInstrs[idx];
+      const mnem = (pl.mnemonic ?? '').toUpperCase();
+      if (mnem !== 'JMP' || pl.operands.length !== 1) continue;
+      const targetRaw = pl.operands[0].trim();
+      const targetUpper = targetRaw.toUpperCase();
+
+      if (targetUpper === '$') {
+        diagnostics.push({
+          lineNumber: pl.lineNumber,
+          severity: 'WARNING',
+          category: 'LOGIC',
+          message: "Bucle infinito: 'JMP $' salta indefinidamente sobre la misma instrucción.",
+          suggestion: 'Reemplaza por RET, HLT o una condición de salida.',
+          sourceLine: pl.rawLine,
+        });
+        continue;
+      }
+
+      // Buscar etiqueta previa definida antes o en esta instrucción (en misma línea o en línea previa)
+      const targetAddr = symbols.get(targetUpper);
+      let targetIdx = codeInstrs.findIndex(
+        (cand, cIdx) => cIdx <= idx && cand.label?.toUpperCase() === targetUpper,
+      );
+      if (targetIdx < 0 && targetAddr !== undefined && targetAddr <= pl.address) {
+        targetIdx = codeInstrs.findIndex((cand, cIdx) => cIdx <= idx && cand.address >= targetAddr);
+      }
+      if (targetIdx >= 0) {
+        let hasExitBetween = false;
+        for (let k = targetIdx; k < idx; k++) {
+          const midMnem = (codeInstrs[k].mnemonic ?? '').toUpperCase();
+          if (
+            midMnem === 'RET' ||
+            midMnem === 'RETF' ||
+            midMnem === 'IRET' ||
+            midMnem === 'HLT' ||
+            midMnem === '.EXIT' ||
+            midMnem === 'IN' ||
+            midMnem === 'OUT' ||
+            (midMnem.startsWith('J') && midMnem !== 'JMP') ||
+            midMnem.startsWith('LOOP')
+          ) {
+            hasExitBetween = true;
+            break;
+          }
+          if (midMnem === 'INT') {
+            const lit = parseNumberLiteral(codeInstrs[k].operands[0] ?? '');
+            if (lit.valid && (lit.value & 0xff) === 0x20) {
+              hasExitBetween = true;
+              break;
+            }
+          }
+        }
+        if (!hasExitBetween) {
+          diagnostics.push({
+            lineNumber: pl.lineNumber,
+            severity: 'WARNING',
+            category: 'LOGIC',
+            message: `Posible bucle infinito: 'JMP ${targetRaw}' repite el bloque sin ninguna condición de salida.`,
+            suggestion: `Agrega un salto condicional (ej. JZ, JNZ, JC) o una condición para salir de '${targetRaw}'.`,
+            sourceLine: pl.rawLine,
+          });
+        }
+      }
+    }
+
+    if (programType === 'EXE' && usesAtData && !dsWritten) {
+      const firstCode = parsedLines.find((p) => p.section === 'CODE' && p.dataBytes === null);
+      diagnostics.push({
+        lineNumber: firstCode?.lineNumber ?? 1,
+        severity: 'WARNING',
+        category: 'LOGIC',
+        message: 'El programa .EXE utiliza @DATA pero nunca inicializa el segmento de datos DS.',
+        suggestion: "Agrega 'MOV AX, @DATA' y 'MOV DS, AX' al inicio de tu procedimiento.",
+        sourceLine: firstCode?.rawLine ?? '',
+      });
+    }
   }
 }
 
@@ -1738,6 +2600,7 @@ function addError(
     diagnostics.push({
       lineNumber: lineNum,
       severity: 'ERROR',
+      category: 'COMPILATION',
       message,
       suggestion,
       sourceLine,
@@ -1758,7 +2621,75 @@ function writeWord(out: number[], value: number): void {
   out.push((value >> 8) & 0xff);
 }
 
-function toSigned16(v: number): number {
-  const u = v & 0xffff;
-  return u >= 0x8000 ? u - 0x10000 : u;
+function parsePeripheralDirectives(lines: readonly string[]): DeclaredPeripheral[] {
+  const result: DeclaredPeripheral[] = [];
+  const seenKey = new Set<string>();
+
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    const match = trimmed.match(/^(?:;\s*[@#]|#)\s*PERIFERICO\b[:\s]*(.+)$/i);
+    if (!match) continue;
+    const body = match[1].trim();
+    const segments = body.split(',').map((s) => s.trim()).filter(Boolean);
+
+    for (const seg of segments) {
+      // Soportar formatos: "LEDS 10h", "7SEG=20h", "7SEG 20h HEX \"Monto\"", "TECLADO 30h", "BOTONES 31h", "CONSOLA"
+      const quoteMatch = seg.match(/"([^"]+)"/);
+      const customLabel = quoteMatch ? quoteMatch[1].trim() : undefined;
+      const withoutQuote = seg.replace(/"[^"]*"/g, '').trim();
+      const normalized = withoutQuote.replace(/=/g, ' ');
+      const tokens = normalized.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) continue;
+
+      const kindTok = tokens[0].toUpperCase();
+      let kind: DeclaredPeripheral['kind'] | null = null;
+      let defaultPort = 0x20;
+      if (kindTok === '7SEG' || kindTok === 'DISPLAY' || kindTok === 'SIETE_SEG') {
+        kind = 'seven_seg';
+        defaultPort = 0x20;
+      } else if (kindTok === 'LEDS' || kindTok === 'LED') {
+        kind = 'leds';
+        defaultPort = 0x10;
+      } else if (kindTok === 'TECLADO' || kindTok === 'KEYPAD') {
+        kind = 'keypad';
+        defaultPort = 0x30;
+      } else if (kindTok === 'BOTONES' || kindTok === 'BOTON' || kindTok === 'BUTTONS') {
+        kind = 'buttons';
+        defaultPort = 0x31;
+      } else if (kindTok === 'CONSOLA' || kindTok === 'PANTALLA' || kindTok === 'CONSOLE') {
+        kind = 'console';
+        defaultPort = 0x00;
+      }
+      if (!kind) continue;
+
+      let port = defaultPort;
+      let sevenSegMode: DeclaredPeripheral['sevenSegMode'] | undefined;
+      for (let t = 1; t < tokens.length; t++) {
+        const tokUpper = tokens[t].toUpperCase();
+        if (tokUpper === 'DEC' || tokUpper === 'NUM') sevenSegMode = 'dec';
+        else if (tokUpper === 'HEX') sevenSegMode = 'hex';
+        else if (tokUpper === 'ASCII') sevenSegMode = 'ascii';
+        else if (tokUpper === 'RAW' || tokUpper === 'SEG') sevenSegMode = 'raw';
+        else {
+          const parsedPort = parseNumberLiteral(tokens[t]);
+          if (parsedPort.valid) {
+            port = parsedPort.value & 0xff;
+          }
+        }
+      }
+
+      const key = `${kind}:${port}`;
+      if (!seenKey.has(key)) {
+        seenKey.add(key);
+        result.push({
+          kind,
+          port,
+          label: customLabel,
+          sevenSegMode,
+        });
+      }
+    }
+  }
+
+  return result;
 }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FolderPlus, X } from 'lucide-react';
 import { PROJECT_TEMPLATES, ProjectTemplate } from '../ide/templates';
 
@@ -11,6 +11,13 @@ interface NewProjectModalProps {
 export const NewProjectModal: React.FC<NewProjectModalProps> = ({ open, onClose, onCreate }) => {
   const [selected, setSelected] = useState<ProjectTemplate>(PROJECT_TEMPLATES[0]);
   const [projectName, setProjectName] = useState<string>(PROJECT_TEMPLATES[0].defaultProjectName);
+
+  useEffect(() => {
+    if (open) {
+      setSelected(PROJECT_TEMPLATES[0]);
+      setProjectName(PROJECT_TEMPLATES[0].defaultProjectName);
+    }
+  }, [open]);
 
   if (!open) return null;
 
@@ -31,7 +38,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ open, onClose,
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-300 bg-slate-50">
           <div className="flex items-center gap-2">
             <FolderPlus className="w-4 h-4 text-sky-700" />
-            <h2 className="text-sm font-bold text-black">Nuevo Proyecto 8086</h2>
+            <h2 className="text-sm font-bold text-black">Nuevo Proyecto 8086 (.COM por defecto)</h2>
           </div>
           <button
             type="button"
@@ -45,7 +52,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ open, onClose,
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           <div>
             <label className="block text-xs font-bold text-black mb-2">
-              Selecciona una plantilla inicial
+              Formato y plantilla inicial (.COM recomendado)
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {PROJECT_TEMPLATES.map((tpl) => {
